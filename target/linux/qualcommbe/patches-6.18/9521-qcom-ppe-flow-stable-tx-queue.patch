@@ -1,0 +1,18 @@
+net: ethernet: qualcomm: select the EDMA TX queue by flow
+
+The current CPU can change while a flow is active. Packets then
+reach different asynchronous DMA rings. Select the queue by the
+SKB flow hash instead. Unhashable packets stay on queue zero.
+
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_port.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_port.c
+@@ -86,7 +86,4 @@
+ {
+-	int cpu = get_cpu();
+-
+-	put_cpu();
+-
+-	return cpu;
++	/* Keep packets of a flow on the same EDMA transmit ring. */
++	return skb_get_hash(skb) % READ_ONCE(netdev->real_num_tx_queues);
+ }
