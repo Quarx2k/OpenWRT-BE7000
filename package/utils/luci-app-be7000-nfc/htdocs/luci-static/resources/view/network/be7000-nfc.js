@@ -39,10 +39,11 @@ return view.extend({
 		var note = E('p', { 'class': 'cbi-section-descr' });
 		var result = E('p', { role: 'status' }, info.error || '');
 		var button = E('button', { 'class': 'cbi-button cbi-button-action', click: ui.createHandlerFn(this, function() {
+			var writeRecord = enabled.checked;
 			button.disabled = true;
-			return save(enabled.checked, select.value || '', mode.value, text.value, uri.value, ssid.value, key.value, security.value).then(function(reply) {
+			return save(writeRecord, select.value || '', mode.value, text.value, uri.value, ssid.value, key.value, security.value).then(function(reply) {
 				if (!reply.ok) throw new Error(reply.error || 'Не удалось записать NFC.');
-				result.textContent = enabled.checked ? 'Записано.' : 'NFC отключён.';
+				result.textContent = writeRecord ? 'Записано.' : 'Запись NFC-метки очищена.';
 			}).catch(function(err) {
 				ui.addNotification(null, E('p', {}, err.message), 'error');
 			}).finally(update);
@@ -83,7 +84,9 @@ return view.extend({
 		return E('div', {}, [
 			E('h2', {}, 'NFC'),
 			E('div', { 'class': 'cbi-section', style: 'max-width:760px;padding:1.2em' }, [
-				E('p', {}, E('label', {}, [ enabled, ' Включить NFC' ])),
+				E('p', {}, E('label', {}, [ enabled, ' Записывать и обновлять NFC-метку' ])),
+				E('p', { 'class': 'cbi-section-descr' },
+					'Пассивная метка хранит последнюю запись. Чтобы очистить её, снимите флажок и нажмите «Сохранить».'),
 				E('p', {}, [ E('label', { style: 'display:block;margin-bottom:.5em' }, 'Содержимое метки'), mode ]),
 				wifiRow, textRow, uriRow, manualRow,
 				note,
