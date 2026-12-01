@@ -189,7 +189,7 @@ rename_secondary() {
 }
 
 prepare_wireless() {
-	local option value channel width wanted_mlo=0
+	local option value channel width device wanted_mlo=0
 	rename_secondary
 	find_radio || fail no_radio
 	if [[ $current == dual && $mlo == 1 ]]; then
@@ -303,6 +303,14 @@ prepare_wireless() {
 			EHT20|EHT40|EHT80) ;;
 			*) u set wireless.radio2.htmode=EHT80;;
 		esac
+		# A neighbour scan while adding a fixed MLO link can time out
+		# creating a scan vdev on the split 5 GHz PHY.
+		for device in "$radio" radio2; do
+			case $(get wireless.$device.channel) in
+				''|0|*[!0-9]*) ;;
+				*) u set wireless.$device.noscan=1 ;;
+			esac
+		done
 		u set wireless.$iface.disabled=1
 		u set wireless.default_radio2.disabled=1
 		if [[ -z $(get wireless.be7000_mlo) ]]; then
