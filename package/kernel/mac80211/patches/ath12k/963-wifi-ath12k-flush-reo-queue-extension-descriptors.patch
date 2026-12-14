@@ -1,0 +1,61 @@
+From: Sebastian Salmhofer <sebastian.salmhofer@salmtek.com>
+Subject: [PATCH] wifi: ath12k: flush REO queue extension descriptors before freeing the qdesc
+
+A successful 1 KB REO cache flush can leave dirty extension descriptors
+on QCN9274. A later writeback can corrupt memory after the queue
+descriptor has been freed.
+
+Restore the per-block flush before submitting the base flush with its
+existing completion callback. If an extension flush cannot be queued,
+return the error so the caller keeps the descriptor on the retry list.
+
+Fixes: b706fb4e580b ("wifi: ath12k: Use 1KB Cache Flush Command for QoS TID Descriptors")
+Link: https://lore.kernel.org/r/20260831151011.2336305-1-sebastian.salmhofer@salmtek.com
+Link: https://github.com/perceival/openwrt-flint3/pull/118#issuecomment-7489790989
+Signed-off-by: Sebastian Salmhofer <sebastian.salmhofer@salmtek.com>
+---
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.c
+@@ -225,22 +225,34 @@ int ath12k_wifi7_dp_reo_cache_flush(struct ath12k_base *ab,
+ 				    struct ath12k_dp_rx_tid_rxq *rx_tid)
+ {
+ 	struct ath12k_hal_reo_cmd cmd = {};
++	dma_addr_t paddr = rx_tid->qbuf.paddr_aligned;
++	u32 offset = rx_tid->qbuf.size;
+ 	int ret;
+ 
+-	cmd.addr_lo = lower_32_bits(rx_tid->qbuf.paddr_aligned);
+-	cmd.addr_hi = upper_32_bits(rx_tid->qbuf.paddr_aligned);
++	/* The 1 KB flush can leave dirty extension blocks in the REO cache.
++	 * Flush them before the base command whose status frees the buffer.
++	 */
++	while (offset > HAL_LINK_DESC_ALIGN) {
++		offset -= HAL_LINK_DESC_ALIGN;
++		memset(&cmd, 0, sizeof(cmd));
++		cmd.addr_lo = lower_32_bits(paddr + offset);
++		cmd.addr_hi = upper_32_bits(paddr + offset);
++		ret = ath12k_wifi7_dp_reo_cmd_send(ab, rx_tid,
++						   HAL_REO_CMD_FLUSH_CACHE,
++						   &cmd, NULL);
++		if (ret)
++			return ret;
++	}
++
++	memset(&cmd, 0, sizeof(cmd));
++	cmd.addr_lo = lower_32_bits(paddr);
++	cmd.addr_hi = upper_32_bits(paddr);
+ 	/* HAL_REO_CMD_FLG_FLUSH_FWD_ALL_MPDUS - all pending MPDUs
+ 	 *in the bitmap will be forwarded/flushed to REO output rings
+ 	 */
+ 	cmd.flag = HAL_REO_CMD_FLG_NEED_STATUS |
+ 		   HAL_REO_CMD_FLG_FLUSH_FWD_ALL_MPDUS;
+ 
+-	/* For all QoS TIDs (except NON_QOS), the driver allocates a maximum
+-	 * window size of 1024. In such cases, the driver can issue a single
+-	 * 1KB descriptor flush command instead of sending multiple 128-byte
+-	 * flush commands for each QoS TID, improving efficiency.
+-	 */
+-
+ 	if (rx_tid->tid != HAL_DESC_REO_NON_QOS_TID)
+ 		cmd.flag |= HAL_REO_CMD_FLG_FLUSH_QUEUE_1K_DESC;
+ 
