@@ -37,10 +37,6 @@ awk '/^diff --git a\/kernel\/printk\/be7000_persist.h / { section=1; next } sect
 grep -q BE7000_CRASH_HEADER_SIZE "$work/be7000_persist.h"
 cp "$work/be7000_persist.h" "$linux/kernel/printk/be7000_persist.h"
 patch --dry-run --batch --forward -R -d "$linux" -p1 <"$printk_patch"
-opp_patch=$source_dir/target/linux/qualcommbe/patches-6.18/9517-tty-serial-msm-select-pm-opp.patch
-if ! sed -n '/^config SERIAL_MSM$/,/^config SERIAL_MSM_CONSOLE$/p' "$linux/drivers/tty/serial/Kconfig" | grep -q 'select PM_OPP'; then
-patch --batch -d "$linux" -p1 <"$opp_patch"
-fi
 cp "$source_dir/package/boot/be7000-usb/files/be7000-usb-init" "$root/usr/libexec/"
 chmod 755 "$root/usr/libexec/be7000-usb-init"
 cp "$source_dir/target/linux/generic/other-files/init" "$work/init"
