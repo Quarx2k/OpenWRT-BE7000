@@ -24,8 +24,10 @@ if [[ ! -d $linux ]]; then
     patch --batch -R -d "$linux" -p1 <"$source_dir/target/linux/qualcommbe/patches-6.18/9502-be7000-rpm-handoff.patch"
   fi
 fi
-toolchain=($base/staging_dir/toolchain-aarch64_cortex-a53_gcc-*_musl)
-export PATH=${toolchain[0]}/bin:$base/staging_dir/host/bin:/usr/sbin:/usr/bin:/sbin:/bin
+gcc_version=$(awk -F'"' '$1 == "CONFIG_GCC_VERSION=" {print $2}' "$base/.config")
+toolchain=$base/staging_dir/toolchain-aarch64_cortex-a53_gcc-${gcc_version}_musl
+test -x "$toolchain/bin/aarch64-openwrt-linux-musl-gcc"
+export PATH=$toolchain/bin:$base/staging_dir/host/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export STAGING_DIR=$base/staging_dir/target-aarch64_cortex-a53_musl GCC_HONOUR_COPTS=s
 cross=aarch64-openwrt-linux-musl-
 cmdline='console=ttyMSM0,115200n8 earlycon ubi.block=0,rootfs root=/dev/ubiblock0_1 rootfstype=squashfs rootwait ro maxcpus=4 be7000_printk=1 loglevel=7 pcie_pme=nomsi pcie_port_pm=off panic=10'

@@ -37,8 +37,10 @@ fi
 if ! grep -q ath11k_dp_rx_alloc_skb "$wifi/drivers/net/wireless/ath/ath11k/dp_rx.c"; then
   patch --batch -p1 -d "$wifi" <"$pkg/../../kernel/mac80211/patches/ath11k/953-wifi-ath11k-use-private-page-frag-caches-for-rxdma.patch"
 fi
-toolchain=($base/staging_dir/toolchain-aarch64_cortex-a53_gcc-*_musl)
-export PATH=${toolchain[0]}/bin:$base/staging_dir/host/bin:/usr/sbin:/usr/bin:/sbin:/bin
+gcc_version=$(awk -F'"' '$1 == "CONFIG_GCC_VERSION=" {print $2}' "$base/.config")
+toolchain=$base/staging_dir/toolchain-aarch64_cortex-a53_gcc-${gcc_version}_musl
+test -x "$toolchain/bin/aarch64-openwrt-linux-musl-gcc"
+export PATH=$toolchain/bin:$base/staging_dir/host/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export STAGING_DIR=$base/staging_dir/target-aarch64_cortex-a53_musl GCC_HONOUR_COPTS=s
 version=$(cat "$linux/include/config/kernel.release")
 make -C "$wifi" -j"$jobs" ARCH=arm64 CROSS_COMPILE=aarch64-openwrt-linux-musl- \

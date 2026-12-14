@@ -46,8 +46,10 @@ fi
 [[ -s $linux/.config && -s $root/etc/be7000-system-id ]]
 mkdir -p "$work/dts"
 cp -a "$source_dir/target/linux/qualcommbe/dts/." "$work/dts/"
-toolchain=($base/staging_dir/toolchain-aarch64_cortex-a53_gcc-*_musl)
-export PATH=${toolchain[0]}/bin:$base/staging_dir/host/bin:/usr/sbin:/usr/bin:/sbin:/bin
+gcc_version=$(awk -F'"' '$1 == "CONFIG_GCC_VERSION=" {print $2}' "$base/.config")
+toolchain=$base/staging_dir/toolchain-aarch64_cortex-a53_gcc-${gcc_version}_musl
+test -x "$toolchain/bin/aarch64-openwrt-linux-musl-gcc"
+export PATH=$toolchain/bin:$base/staging_dir/host/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export STAGING_DIR=$base/staging_dir/target-aarch64_cortex-a53_musl
 export GCC_HONOUR_COPTS=s
 cross=aarch64-openwrt-linux-musl-
