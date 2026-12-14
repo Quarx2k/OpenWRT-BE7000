@@ -23,6 +23,10 @@
 	};
 };
 
+&q6_region {
+	status = "okay";
+};
+
 &soc {
 	q6v5_wcss: remoteproc@cd00000 {
 		compatible = "qcom,ipq9574-wcss-sec-pil";
