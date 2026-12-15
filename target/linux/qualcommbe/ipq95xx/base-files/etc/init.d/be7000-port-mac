@@ -1,0 +1,50 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+
+START=15
+
+be7000_valid_factory_mac() {
+	case "$1" in
+		00:00:00:00:00:00) return 1 ;;
+		?[048c]:??:??:??:??:??) return 0 ;;
+	esac
+	return 1
+}
+
+be7000_replace_random_mac() {
+	local dev="$1" mac="$2" address
+
+	[ -r "/sys/class/net/$dev/addr_assign_type" ] || return 0
+	[ "$(cat "/sys/class/net/$dev/addr_assign_type")" = 1 ] || return 0
+
+	for address in /sys/class/net/*/address; do
+		[ "$address" = "/sys/class/net/$dev/address" ] && continue
+		[ "$(cat "$address")" != "$mac" ] || return 0
+	done
+
+	ip link set dev "$dev" address "$mac"
+}
+
+boot() {
+	local art mac
+
+	case "$(board_name)" in
+		xiaomi,be7000|xiaomi,be7000-nand) ;;
+		*) return 0 ;;
+	esac
+
+	. /lib/functions/system.sh
+	art=$(find_mtd_chardev "0:ART")
+	[ -c "$art" ] || art=$(find_mtd_chardev "stock-0:ART")
+	[ -c "$art" ] || return 0
+
+	# ART stores the first three Ethernet addresses at offsets 0, 6 and 12.
+	mac=$(get_mac_binary "$art" 12)
+	be7000_valid_factory_mac "$mac" && be7000_replace_random_mac eth2 "$mac"
+
+	# ART has no fourth entry. Derive a local address from its first entry.
+	mac=$(get_mac_binary "$art" 0)
+	if be7000_valid_factory_mac "$mac"; then
+		be7000_replace_random_mac eth3 "$(macaddr_setbit_la "$mac")"
+	fi
+}
