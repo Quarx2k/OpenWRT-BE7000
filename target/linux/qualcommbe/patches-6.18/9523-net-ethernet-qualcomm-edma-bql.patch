@@ -1,0 +1,284 @@
+net: ethernet: qualcomm: add opt-in BQL to EDMA TX
+
+An asymmetric 2.5G WAN and 1G LAN CPU-forwarding path can hold a large
+batch of frames in the TX ring, increasing RTT while TCP saturates LAN.
+Let the network stack track bytes outstanding on each EDMA TX queue.
+
+Charge a successful enqueue before ringing the doorbell and report the
+matching SKBs once per NAPI poll. Retain accounting across port down/up,
+where the rings survive, and skip queue handling during final drain.
+
+The tx_bql parameter is off by default. PPE forwarding is unchanged.
+The approach is based on the BQL experiment in Beam WRT PR #30.
+
+diff --git a/drivers/net/ethernet/qualcomm/ppe/edma.c b/drivers/net/ethernet/qualcomm/ppe/edma.c
+index 2e13669..2fe1110 100644
+--- a/drivers/net/ethernet/qualcomm/ppe/edma.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma.c
+@@ -68,4 +68,8 @@ MODULE_PARM_DESC(edma_tx_mitigation_pkt_cnt,
+ 		 "Tx mitigation packet count value (default:16, min:0, max: 256)");
+ 
++bool edma_tx_bql;
++module_param_named(tx_bql, edma_tx_bql, bool, 0444);
++MODULE_PARM_DESC(tx_bql, "Enable Byte Queue Limits for CPU TX (default: off)");
++
+ static int tx_requeue_stop;
+ module_param(tx_requeue_stop, int, 0640);
+diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.c b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.c
+index 0001a45..b8c424f 100644
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.c
+@@ -26,5 +26,5 @@ static void edma_cfg_txcmpl_ring_cleanup(struct edma_txcmpl_ring *txcmpl_ring)
+ 
+ 	/* Free any buffers assigned to any descriptors. */
+-	edma_tx_complete(EDMA_TX_RING_SIZE - 1, txcmpl_ring);
++	edma_tx_complete(EDMA_TX_RING_SIZE - 1, txcmpl_ring, NULL);
+ 
+ 	/* Free Tx cmpl ring descriptors. */
+@@ -567,4 +567,9 @@ void edma_cfg_tx_enable_interrupts(u32 port_id)
+ 		ring_idx = ((port_id - 1) * num_possible_cpus()) + i;
+ 		txcmpl_ring = &edma_ctx->txcmpl_rings[ring_idx];
++		if (edma_tx_bql) {
++			/* Poll completions left pending while the port was down. */
++			edma_tx_schedule(txcmpl_ring);
++			continue;
++		}
+ 		reg = EDMA_BASE_OFFSET + EDMA_REG_TX_INT_MASK(txcmpl_ring->id);
+ 		regmap_write(regmap, reg, edma_ctx->intr_info.intr_mask_txcmpl);
+diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_port.c b/drivers/net/ethernet/qualcomm/ppe/edma_port.c
+index 277e099..18a942c 100644
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_port.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_port.c
+@@ -76,7 +76,12 @@ static void edma_port_deconfigure(struct net_device *netdev)
+ 	struct ppe_port *port = port_priv->ppe_port;
+ 	int port_id = port->port_id;
++	unsigned int queue;
+ 
+ 	edma_cfg_tx_napi_delete(port_id);
+ 	edma_cfg_tx_rings_disable(port_id);
++
++	if (edma_tx_bql)
++		for (queue = 0; queue < netdev->real_num_tx_queues; queue++)
++			netdev_tx_reset_subqueue(netdev, queue);
+ }
+ 
+@@ -117,7 +122,10 @@ static int edma_port_open(struct net_device *netdev)
+ 
+ 	edma_cfg_tx_napi_enable(port_id);
++	if (edma_tx_bql)
++		netif_tx_start_all_queues(netdev);
+ 	edma_cfg_tx_enable_interrupts(port_id);
+ 
+-	netif_start_queue(netdev);
++	if (!edma_tx_bql)
++		netif_start_queue(netdev);
+ 
+ 	return 0;
+@@ -133,5 +141,10 @@ static int edma_port_close(struct net_device *netdev)
+ 		return -EINVAL;
+ 
+-	netif_stop_queue(netdev);
++	if (edma_tx_bql)
++		netif_tx_disable(netdev);
++	else
++		netif_stop_queue(netdev);
++
++	/* Keep BQL accounting while the hardware rings remain allocated. */
+ 
+ 	/* 20ms delay would provide a plenty of margin to take care of in-flight packets. */
+@@ -203,6 +216,8 @@ static netdev_tx_t edma_port_xmit(struct sk_buff *skb,
+ 	port_priv = netdev_priv(dev);
+ 
+-	/* Select a TX ring. */
+-	skbq = (skb_get_queue_mapping(skb) & (num_possible_cpus() - 1));
++	/* Select the ring belonging to the netdevice TX queue. */
++	skbq = skb_get_queue_mapping(skb);
++	if (!edma_tx_bql)
++		skbq &= num_possible_cpus() - 1;
+ 
+ 	txdesc_ring = (struct edma_txdesc_ring *)port_priv->txr_map[skbq];
+@@ -356,7 +371,7 @@ void edma_port_destroy(struct ppe_port *port)
+ 	struct net_device *netdev = edma_ctx->netdev_arr[port_id - 1];
+ 
++	unregister_netdev(netdev);
+ 	edma_port_deconfigure(netdev);
+ 	edma_port_stats_free(netdev);
+-	unregister_netdev(netdev);
+ 	ppe_offload_port_set(port->ppe_dev, port_id, NULL);
+ 	free_netdev(netdev);
+@@ -403,4 +418,12 @@ int edma_port_setup(struct ppe_port *port)
+ 	}
+ 
++	if (edma_tx_bql) {
++		ret = netif_set_real_num_tx_queues(netdev, num_possible_cpus());
++		if (ret) {
++			free_netdev(netdev);
++			return ret;
++		}
++	}
++
+ 	SET_NETDEV_DEV(netdev, ppe_dev->dev);
+ 	netdev->dev.of_node = np;
+diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_tx.c b/drivers/net/ethernet/qualcomm/ppe/edma_tx.c
+index f98bcbb..5094369 100644
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_tx.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_tx.c
+@@ -90,4 +90,5 @@ enum edma_tx_gso_status edma_tx_gso_segment(struct sk_buff *skb,
+  * @work_to_do: Work to do.
+  * @txcmpl_ring: Tx Completion ring.
++ * @completed: BQL statistics for this poll, or NULL during final drain.
+  *
+  * Reap Tx completion descriptors of the transmitted
+@@ -96,5 +97,6 @@ enum edma_tx_gso_status edma_tx_gso_segment(struct sk_buff *skb,
+  * Return the number descriptors for which Tx complete is done.
+  */
+-u32 edma_tx_complete(u32 work_to_do, struct edma_txcmpl_ring *txcmpl_ring)
++u32 edma_tx_complete(u32 work_to_do, struct edma_txcmpl_ring *txcmpl_ring,
++		     struct edma_tx_completed *completed)
+ {
+ 	struct edma_txcmpl_stats *txcmpl_stats = &txcmpl_ring->txcmpl_stats;
+@@ -195,4 +197,8 @@ u32 edma_tx_complete(u32 work_to_do, struct edma_txcmpl_ring *txcmpl_ring)
+ 			}
+ 
++			if (edma_tx_bql && completed) {
++				completed->packets++;
++				completed->bytes += skb->len;
++			}
+ 			dev_kfree_skb(skb);
+ 		}
+@@ -210,4 +216,8 @@ u32 edma_tx_complete(u32 work_to_do, struct edma_txcmpl_ring *txcmpl_ring)
+ 	regmap_write(regmap, reg, cons_idx);
+ 
++	/* Cleanup can run after the owning netdevice has been freed. */
++	if (!completed || edma_tx_bql)
++		return count;
++
+ 	/* If tx_requeue_stop disabled (tx_requeue_stop = 0)
+ 	 * Fetch the tx queue of interface and check if it is stopped.
+@@ -230,4 +240,22 @@ u32 edma_tx_complete(u32 work_to_do, struct edma_txcmpl_ring *txcmpl_ring)
+ }
+ 
++static void edma_tx_complete_bql(struct edma_txcmpl_ring *ring,
++				 const struct edma_tx_completed *completed)
++{
++	struct net_device *dev = ring->napi.dev;
++	unsigned int queue = (ring - edma_ctx->txcmpl_rings) %
++			     num_possible_cpus();
++	struct netdev_queue *txq = netdev_get_tx_queue(dev, queue);
++
++	netdev_tx_completed_queue(txq, completed->packets, completed->bytes);
++
++	if (!edma_ctx->tx_requeue_stop && netif_tx_queue_stopped(txq)) {
++		__netif_tx_lock(txq, smp_processor_id());
++		if (netif_running(dev) && netif_carrier_ok(dev))
++			netif_tx_wake_queue(txq);
++		__netif_tx_unlock(txq);
++	}
++}
++
+ /**
+  * edma_tx_napi_poll - EDMA TX NAPI handler.
+@@ -243,11 +271,13 @@ int edma_tx_napi_poll(struct napi_struct *napi, int budget)
+ 	struct regmap *regmap = ppe_dev->regmap;
+ 	u32 txcmpl_intr_status;
++	struct edma_tx_completed completed = {};
+ 	int work_done = 0;
+ 	u32 data, reg;
+ 
+ 	do {
+-		work_done += edma_tx_complete(budget - work_done, txcmpl_ring);
++		work_done += edma_tx_complete(budget - work_done, txcmpl_ring,
++					     &completed);
+ 		if (work_done >= budget)
+-			return work_done;
++			break;
+ 
+ 		reg = EDMA_BASE_OFFSET + EDMA_REG_TX_INT_STAT(txcmpl_ring->id);
+@@ -256,4 +286,9 @@ int edma_tx_napi_poll(struct napi_struct *napi, int budget)
+ 	} while (txcmpl_intr_status);
+ 
++	if (edma_tx_bql && completed.bytes)
++		edma_tx_complete_bql(txcmpl_ring, &completed);
++	if (work_done >= budget)
++		return work_done;
++
+ 	/* No more packets to process. Finish NAPI processing. */
+ 	napi_complete(napi);
+@@ -275,12 +310,9 @@ int edma_tx_napi_poll(struct napi_struct *napi, int budget)
+  * Return IRQ handler code.
+  */
+-irqreturn_t edma_tx_handle_irq(int irq, void *ctx)
++void edma_tx_schedule(struct edma_txcmpl_ring *txcmpl_ring)
+ {
+-	struct edma_txcmpl_ring *txcmpl_ring = (struct edma_txcmpl_ring *)ctx;
+-	struct ppe_device *ppe_dev = edma_ctx->ppe_dev;
+-	struct regmap *regmap = ppe_dev->regmap;
++	struct regmap *regmap = edma_ctx->ppe_dev->regmap;
+ 	u32 reg;
+ 
+-	pr_debug("irq: irq=%d txcmpl_ring_id=%u\n", irq, txcmpl_ring->id);
+ 	if (likely(napi_schedule_prep(&txcmpl_ring->napi))) {
+ 		/* Disable TxCmpl intr. */
+@@ -289,5 +321,12 @@ irqreturn_t edma_tx_handle_irq(int irq, void *ctx)
+ 		__napi_schedule(&txcmpl_ring->napi);
+ 	}
++}
++
++irqreturn_t edma_tx_handle_irq(int irq, void *ctx)
++{
++	struct edma_txcmpl_ring *txcmpl_ring = ctx;
+ 
++	pr_debug("irq: irq=%d txcmpl_ring_id=%u\n", irq, txcmpl_ring->id);
++	edma_tx_schedule(txcmpl_ring);
+ 	return IRQ_HANDLED;
+ }
+@@ -684,4 +723,5 @@ enum edma_tx_status edma_tx_ring_xmit(struct net_device *netdev,
+ 	struct device *dev = ppe_dev->dev;
+ 	int port_id = port->port_id;
++	unsigned int bytes = skb->len;
+ 	u32 hw_next_to_use = 0;
+ 	u32 reg;
+@@ -793,4 +833,12 @@ enum edma_tx_status edma_tx_ring_xmit(struct net_device *netdev,
+ 		 skb->len, port_id, hw_next_to_use, skb->ip_summed);
+ 
++	/* The hardware can complete the skb as soon as it sees the doorbell. */
++	if (edma_tx_bql) {
++		unsigned int queue = (txdesc_ring - edma_ctx->tx_rings) %
++				     num_possible_cpus();
++
++		netdev_tx_sent_queue(netdev_get_tx_queue(netdev, queue), bytes);
++	}
++
+ 	dsb(st);
+ 
+@@ -800,5 +848,5 @@ enum edma_tx_status edma_tx_ring_xmit(struct net_device *netdev,
+ 	u64_stats_update_begin(&stats->syncp);
+ 	stats->tx_pkts++;
+-	stats->tx_bytes += skb->len;
++	stats->tx_bytes += bytes;
+ 	u64_stats_update_end(&stats->syncp);
+ 
+diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_tx.h b/drivers/net/ethernet/qualcomm/ppe/edma_tx.h
+index a71c641..528b62b 100644
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_tx.h
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_tx.h
+@@ -289,4 +289,10 @@ struct edma_txcmpl_ring {
+ };
+ 
++struct edma_tx_completed {
++	unsigned int packets;
++	unsigned int bytes;
++};
++
++extern bool edma_tx_bql;
+ extern int edma_tx_napi_budget;
+ extern int edma_tx_mitigation_timer;
+@@ -298,5 +304,7 @@ enum edma_tx_status edma_tx_ring_xmit(struct net_device *netdev,
+ 			       struct edma_port_tx_stats *stats);
+ u32 edma_tx_complete(u32 work_to_do,
+-		     struct edma_txcmpl_ring *txcmpl_ring);
++		     struct edma_txcmpl_ring *txcmpl_ring,
++		     struct edma_tx_completed *completed);
++void edma_tx_schedule(struct edma_txcmpl_ring *txcmpl_ring);
+ irqreturn_t edma_tx_handle_irq(int irq, void *ctx);
+ int edma_tx_napi_poll(struct napi_struct *napi, int budget);
