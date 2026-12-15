@@ -1,0 +1,76 @@
+Subject: [PATCH] net: pcs: ipq9574: preserve QXGMII channel speed on reopen
+
+In 10G-QXGMII mode the PCS is shared across four ports. Administratively
+reopening one MAC runs pcs_config again while its peer PHY can retain
+the copper link and the current channel speed. Unconditionally writing
+the initial 10G speed to that channel drops its in-band link and
+prevents pcs_link_up from applying the negotiated speed again.
+
+Initialize each QXGMII channel once after a PCS reset. On subsequent
+configuration keep the current speed and retain the existing AN and
+full-duplex setup. Cold initialization and the rate changes in
+pcs_link_up use the existing sequence.
+
+On the BE7000, reopening a 1 Gbit/s LAN3 changed its MII control from
+0x1140 to 0x3140 and cleared the PCS link bit while the QCA8084 copper
+link stayed up. Restoring the speed bits alone recovered the link.
+
+--- a/drivers/net/pcs/pcs-qcom-ipq9574.c
++++ b/drivers/net/pcs/pcs-qcom-ipq9574.c
+@@ -160,6 +160,7 @@
+ 	void __iomem *base;
+ 	struct regmap *regmap;
+ 	phy_interface_t interface;
++	unsigned long qxgmii_configured;
+ 
+ 	/* RX clock supplied to NSSCC */
+ 	struct clk_hw rx_hw;
+@@ -350,6 +351,7 @@
+ 
+ 	/* Assert XPCS reset */
+ 	reset_control_assert(qpcs->xpcs_rstc);
++	qpcs->qxgmii_configured = 0;
+ 
+ 	/* Configure PCS interface mode */
+ 	mask = PCS_MODE_SEL_MASK;
+@@ -553,7 +555,7 @@
+ 				  int index,
+ 				  phy_interface_t interface)
+ {
+-	unsigned int reg, val;
++	unsigned int reg, mask, val;
+ 	int ret;
+ 
+ 	/* Configure the XPCS for USXGMII mode if required */
+@@ -609,10 +611,27 @@
+ 		return ret;
+ 
+ 	reg = (index == 0) ? XPCS_MII_CTRL : XPCS_MII1_CTRL(index);
+-	/* Advertise 10G/full while AN runs; link-up applies the result */
+-	return regmap_update_bits(qpcs->regmap, reg,
+-				  XPCS_MII_AN_EN | XPCS_SPEED_MASK | XPCS_DUPLEX_FULL,
+-				  XPCS_MII_AN_EN | XPCS_SPEED_10000 | XPCS_DUPLEX_FULL);
++	/*
++	 * Seed the speed for initial negotiation once per QXGMII channel.
++	 * A MAC reopen can leave the peer PHY linked at the negotiated rate.
++	 * Replacing that rate with 10G prevents in-band link detection.
++	 */
++	mask = XPCS_MII_AN_EN | XPCS_DUPLEX_FULL;
++	val = mask;
++	if (interface != PHY_INTERFACE_MODE_10G_QXGMII ||
++	    !test_bit(index, &qpcs->qxgmii_configured)) {
++		mask |= XPCS_SPEED_MASK;
++		val |= XPCS_SPEED_10000;
++	}
++
++	ret = regmap_update_bits(qpcs->regmap, reg, mask, val);
++	if (ret)
++		return ret;
++
++	if (interface == PHY_INTERFACE_MODE_10G_QXGMII)
++		set_bit(index, &qpcs->qxgmii_configured);
++
++	return 0;
+ }
+ 
+ static int ipq_pcs_config_10gbaser(struct ipq_pcs *qpcs)
