@@ -1,0 +1,107 @@
+Subject: [PATCH] net: pcs: ipq9574: program QXGMII EEE on Xiaomi BE7000
+
+The QCA8084 can negotiate EEE with a copper link partner and signal
+Low Power Idle over the internal link. Configure the IPQ9574 PCS side
+with the signaling, timers and transparency fields used by Qualcomm
+SSDK for UQXGMII. This leaves the copper PHY advertising its EEE modes.
+
+Keep the change scoped to the tested Xiaomi BE7000 QXGMII setup.
+Propagate errors and preserve unrelated PCS fields.
+
+Reference: https://github.com/openwrt/qca-ssdk/blob/bb4f3f0b947ebfce51c78a8d39f57c7c758521c9/src/adpt/hppe/adpt_hppe_uniphy.c#L409
+
+diff --git a/drivers/net/pcs/pcs-qcom-ipq9574.c b/drivers/net/pcs/pcs-qcom-ipq9574.c
+index f7c9182..0cfa74e 100644
+--- a/drivers/net/pcs/pcs-qcom-ipq9574.c
++++ b/drivers/net/pcs/pcs-qcom-ipq9574.c
+@@ -101,6 +101,25 @@
+ #define XPCS_DIG_STS			0x3800a
+ #define XPCS_DIG_STS_AM_COUNT		GENMASK(14, 0)
+ 
++#define XPCS_EEE_MODE_CTRL0		0x38006
++#define XPCS_EEE_LTX_EN			BIT(0)
++#define XPCS_EEE_LRX_EN			BIT(1)
++#define XPCS_EEE_SIGN			BIT(6)
++#define XPCS_EEE_MULT_FACT_100NS		GENMASK(11, 8)
++
++#define XPCS_EEE_TX_TIMER		0x38008
++#define XPCS_EEE_TX_TSL			GENMASK(5, 0)
++#define XPCS_EEE_TX_TLU			GENMASK(7, 6)
++#define XPCS_EEE_TX_TWL			GENMASK(12, 8)
++
++#define XPCS_EEE_RX_TIMER		0x38009
++#define XPCS_EEE_RX_RES_100US		GENMASK(7, 0)
++#define XPCS_EEE_RX_TWR			GENMASK(13, 8)
++
++#define XPCS_EEE_MODE_CTRL1		0x3800b
++#define XPCS_EEE_TRANSPARENT_TX		BIT(0)
++#define XPCS_EEE_TRANSPARENT_RX		BIT(8)
++
+ /* DIG control for MII1 - MII3 */
+ #define XPCS_MII1_DIG_CTRL(x)		(0x1a8000 + 0x10000 * ((x) - 1))
+ #define XPCS_MII1_USXG_ADPT_RESET	BIT(5)
+@@ -549,6 +568,43 @@ static int ipq_pcs_config_2500basex(struct ipq_pcs *qpcs)
+ 	return ipq_pcs_config_mode(qpcs, PHY_INTERFACE_MODE_2500BASEX);
+ }
+ 
++static int ipq_pcs_config_qxgmii_eee(struct ipq_pcs *qpcs)
++{
++	struct regmap *map = qpcs->regmap;
++	int ret;
++
++	ret = regmap_update_bits(map, XPCS_EEE_MODE_CTRL0,
++				 XPCS_EEE_SIGN | XPCS_EEE_MULT_FACT_100NS,
++				 XPCS_EEE_SIGN |
++				 FIELD_PREP(XPCS_EEE_MULT_FACT_100NS, 1));
++	if (ret)
++		return ret;
++
++	ret = regmap_update_bits(map, XPCS_EEE_TX_TIMER,
++				 XPCS_EEE_TX_TSL | XPCS_EEE_TX_TLU |
++				 XPCS_EEE_TX_TWL,
++				 FIELD_PREP(XPCS_EEE_TX_TSL, 0xa) |
++				 FIELD_PREP(XPCS_EEE_TX_TLU, 0x3) |
++				 FIELD_PREP(XPCS_EEE_TX_TWL, 0x16));
++	if (ret)
++		return ret;
++
++	ret = regmap_update_bits(map, XPCS_EEE_RX_TIMER,
++				 XPCS_EEE_RX_RES_100US | XPCS_EEE_RX_TWR,
++				 FIELD_PREP(XPCS_EEE_RX_RES_100US, 0xc8) |
++				 FIELD_PREP(XPCS_EEE_RX_TWR, 0x1c));
++	if (ret)
++		return ret;
++
++	ret = regmap_set_bits(map, XPCS_EEE_MODE_CTRL1,
++			      XPCS_EEE_TRANSPARENT_TX | XPCS_EEE_TRANSPARENT_RX);
++	if (ret)
++		return ret;
++
++	return regmap_set_bits(map, XPCS_EEE_MODE_CTRL0,
++			       XPCS_EEE_LTX_EN | XPCS_EEE_LRX_EN);
++}
++
+ static int ipq_pcs_config_usxgmii(struct ipq_pcs *qpcs,
+ 				  int index,
+ 				  phy_interface_t interface)
+@@ -610,9 +666,17 @@ static int ipq_pcs_config_usxgmii(struct ipq_pcs *qpcs,
+ 
+ 	reg = (index == 0) ? XPCS_MII_CTRL : XPCS_MII1_CTRL(index);
+ 	/* Advertise 10G/full while AN runs; link-up applies the result */
+-	return regmap_update_bits(qpcs->regmap, reg,
+-				  XPCS_MII_AN_EN | XPCS_SPEED_MASK | XPCS_DUPLEX_FULL,
+-				  XPCS_MII_AN_EN | XPCS_SPEED_10000 | XPCS_DUPLEX_FULL);
++	ret = regmap_update_bits(qpcs->regmap, reg,
++				 XPCS_MII_AN_EN | XPCS_SPEED_MASK | XPCS_DUPLEX_FULL,
++				 XPCS_MII_AN_EN | XPCS_SPEED_10000 | XPCS_DUPLEX_FULL);
++	if (ret)
++		return ret;
++
++	if (interface == PHY_INTERFACE_MODE_10G_QXGMII &&
++	    of_machine_is_compatible("xiaomi,be7000"))
++		return ipq_pcs_config_qxgmii_eee(qpcs);
++
++	return 0;
+ }
+ 
+ static int ipq_pcs_config_10gbaser(struct ipq_pcs *qpcs)
